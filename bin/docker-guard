@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+"""Deterministic Docker & Docker Compose standards enforcement CLI (DG001-DG006)."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+except ImportError:
+    print(
+        "docker-guard requires PyYAML. Install with: "
+        "pip install pyyaml (or sudo apt-get install python3-yaml)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+ALL_RULES: frozenset[str] = frozenset({"DG001", "DG002", "DG003", "DG004", "DG005", "DG006"})
+SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "node_modules", ".venv", "venv", "vendor", "__pycache__"}
+)
+COMPOSE_BASE_NAMES: tuple[str, ...] = (
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
+ONESHOT_KEYWORDS: tuple[str, ...] = (
+    "init",
+    "migrate",
+    "migration",
+    "seed",
+    "setup",
+    "oneshot",
+    "one-shot",
+    "job",
+)
+
+PRAGMA_RE = re.compile(r"#\s*docker-guard:\s*(.*)$")
+ALLOW_RE = re.compile(r"^allow=([A-Za-z0-9_,\s]+?)(?:\s+--\s*(.*))?$")
+VAR_DEFAULT_RE = re.compile(r"^\$\{[^:}]+(?::-|-)([^}]*)\}$")
+LOOPBACK_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "[::1]"})
+SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\|)")
+
+
+@dataclass(frozen=True)
+class Violation:
+    file: str
+    rule: str
+    message: str
+    fix: str
+    line: int | None = None
+    service: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+
+@dataclass(frozen=True)
+class Pragma:
+    line: int
+    rules: frozenset[str]
+    reason: str
+    valid: bool
+    error: str | None = None
+
+
+class ParseError(Exception):
+    """Raised when a target file cannot be parsed."""
+
+
+def is_workflow_path(path: Path) -> bool:
+    parts = path.parts
+    if path.suffix.lower() not in {".yml", ".yaml"}:
+        return False
+    for idx in range(len(parts) - 2):
+        if parts[idx] == ".github" and parts[idx + 1] == "workflows":
+            return True
+    return False
+
+
+def is_compose_path(path: Path) -> bool:
+    if is_workflow_path(path):
+        return False
+    name = path.name.lower()
+    if not (name.endswith(".yml") or name.endswith(".yaml")):
+        return False
+    return name.startswith("docker-compose") or name.startswith("compose")
+
+
+def is_shell_path(path: Path) -> bool:
+    return path.suffix.lower() == ".sh"
+
+
+def classify_file(path: Path) -> str | None:
+    if is_workflow_path(path):
+        return "workflow"
+    if is_compose_path(path):
+        return "compose"
+    if is_shell_path(path):
+        return "shell"
+    return None
+
+
+def parse_pragmas(content: str) -> tuple[dict[int, Pragma], list[Pragma]]:
+    """Extract all `# docker-guard:` directives keyed by 1-based line number."""
+    valid_by_line: dict[int, Pragma] = {}
+    invalid: list[Pragma] = []
+    for idx, raw_line in enumerate(content.splitlines(), start=1):
+        match = PRAGMA_RE.search(raw_line)
+        if not match:
+            continue
+        body = match.group(1).strip()
+        allow_match = ALLOW_RE.match(body)
+        if not allow_match:
+            invalid.append(
+                Pragma(
+                    line=idx,
+                    rules=frozenset(),
+                    reason="",
+                    valid=False,
+                    error=(
+                        "invalid docker-guard pragma syntax; expected "
+                        "'# docker-guard: allow=DG00X -- <reason>'"
+                    ),
+                )
+            )
+            continue
+
+        raw_rules = [r.strip().upper() for r in allow_match.group(1).split(",") if r.strip()]
+        reason = (allow_match.group(2) or "").strip()
+        unknown = [r for r in raw_rules if r not in ALL_RULES]
+        if not raw_rules or unknown:
+            invalid.append(
+                Pragma(
+                    line=idx,
+                    rules=frozenset(),
+                    reason=reason,
+                    valid=False,
+                    error=(
+                        f"unknown or empty rule ID(s) in pragma: {', '.join(unknown) or '<empty>'}"
+                    ),
+                )
+            )
+            continue
+        if not reason:
+            invalid.append(
+                Pragma(
+                    line=idx,
+                    rules=frozenset(raw_rules),
+                    reason="",
+                    valid=False,
+                    error="pragma is missing mandatory justification ('-- <reason>')",
+                )
+            )
+            continue
+
+        valid_by_line[idx] = Pragma(
+            line=idx,
+            rules=frozenset(raw_rules),
+            reason=reason,
+            valid=True,
+        )
+    return valid_by_line, invalid
+
+
+def _is_comment_or_blank(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def pragmas_above_line(
+    lines: list[str],
+    target_line: int,
+    pragmas: dict[int, Pragma],
+) -> frozenset[str]:
+    """Return rules allowed by pragmas on target_line or contiguous comment lines above it."""
+    allowed: set[str] = set()
+    if target_line in pragmas:
+        allowed.update(pragmas[target_line].rules)
+    cursor = target_line - 1
+    while cursor >= 1:
+        if cursor in pragmas:
+            allowed.update(pragmas[cursor].rules)
+            cursor -= 1
+            continue
+        if _is_comment_or_blank(lines[cursor - 1]):
+            cursor -= 1
+            continue
+        break
+    return frozenset(allowed)
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip()
+    if cleaned in LOOPBACK_IPS:
+        return True
+    var_match = VAR_DEFAULT_RE.match(cleaned)
+    if var_match:
+        default_val = var_match.group(1).strip()
+        return default_val in LOOPBACK_IPS
+    return False
+
+
+def check_port_spec(spec: str) -> str | None:
+    """Return a violation reason if a short-syntax port spec binds non-loopback, else None."""
+    cleaned = spec.strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    # Strip protocol suffix (/tcp, /udp, /sctp)
+    no_proto = cleaned.split("/", 1)[0]
+
+    # IPv6 bracketed host IP: [::1]:8000:8000 or [::]:8000:8000
+    if no_proto.startswith("["):
+        end_bracket = no_proto.find("]")
+        if end_bracket == -1:
+            return f"port '{cleaned}' has malformed IPv6 host binding"
+        host = no_proto[: end_bracket + 1]
+        if _is_loopback_host(host):
+            return None
+        return f"port '{cleaned}' binds to non-loopback address '{host}' (bypasses UFW)"
+
+    # Split colons while ignoring colons inside ${VAR:-default}
+    parts: list[str] = []
+    current: list[str] = []
+    brace_depth = 0
+    for idx, ch in enumerate(no_proto):
+        if ch == "$" and idx + 1 < len(no_proto) and no_proto[idx + 1] == "{":
+            brace_depth += 1
+            current.append(ch)
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            current.append(ch)
+        elif ch == ":" and brace_depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+
+    if len(parts) == 1:
+        # Container-only port (e.g. "8000" or "8000-8010")
+        return None
+    if len(parts) == 2:
+        # HOST:CONTAINER without host IP -> binds to 0.0.0.0
+        return f"port '{cleaned}' binds to 0.0.0.0 (bypasses UFW)"
+    if len(parts) >= 3:
+        host = parts[0]
+        if not host:
+            return f"port '{cleaned}' binds to 0.0.0.0 (bypasses UFW)"
+        if _is_loopback_host(host):
+            return None
+        return f"port '{cleaned}' binds to '{host}' instead of loopback (bypasses UFW)"
+    return None
+
+
+def _compose_node_map(
+    content: str,
+) -> tuple[dict[str, int], dict[str, int], dict[str, list[int]]]:
+    """Extract 1-based line numbers for services, ports keys, and port list items."""
+    service_lines: dict[str, int] = {}
+    ports_key_lines: dict[str, int] = {}
+    port_item_lines: dict[str, list[int]] = {}
+
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return service_lines, ports_key_lines, port_item_lines
+
+    for key_node, val_node in root.value:
+        if key_node.value != "services" or not isinstance(val_node, yaml.MappingNode):
+            continue
+        for svc_key, svc_val in val_node.value:
+            svc_name = str(svc_key.value)
+            service_lines[svc_name] = svc_key.start_mark.line + 1
+            if not isinstance(svc_val, yaml.MappingNode):
+                continue
+            for attr_key, attr_val in svc_val.value:
+                if attr_key.value == "ports":
+                    ports_key_lines[svc_name] = attr_key.start_mark.line + 1
+                    if isinstance(attr_val, yaml.SequenceNode):
+                        port_item_lines[svc_name] = [
+                            item.start_mark.line + 1 for item in attr_val.value
+                        ]
+    return service_lines, ports_key_lines, port_item_lines
+
+
+def _deep_merge_service(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, val in override.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(val, dict):
+            merged[key] = _deep_merge_service(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _is_override_compose(path: Path) -> bool:
+    return path.name.lower() not in COMPOSE_BASE_NAMES
+
+
+def _find_base_compose_services(
+    override_path: Path,
+    file_reader: Any,
+) -> dict[str, dict[str, Any]]:
+    """Load sibling base compose file services for override merging, if present."""
+    parent = override_path.parent
+    for base_name in COMPOSE_BASE_NAMES:
+        candidate = parent / base_name
+        if candidate == override_path:
+            continue
+        content = file_reader(candidate)
+        if content is None:
+            continue
+        try:
+            data = yaml.safe_load(content)
+        except yaml.YAMLError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("services"), dict):
+            return {str(k): v for k, v in data["services"].items() if isinstance(v, dict)}
+    return {}
+
+
+def _is_oneshot_service(service_name: str, cfg: dict[str, Any]) -> bool:
+    restart = cfg.get("restart")
+    if restart is False or (isinstance(restart, str) and restart.strip().lower() == "no"):
+        return True
+    profiles = cfg.get("profiles")
+    if isinstance(profiles, list) and profiles:
+        candidates = [service_name.lower(), *(str(p).lower() for p in profiles)]
+        for candidate in candidates:
+            if any(kw in candidate for kw in ONESHOT_KEYWORDS):
+                return True
+    return False
+
+
+def _has_memory_limit(cfg: dict[str, Any]) -> bool:
+    if cfg.get("mem_limit") not in (None, ""):
+        return True
+    deploy = cfg.get("deploy")
+    if isinstance(deploy, dict):
+        resources = deploy.get("resources")
+        if isinstance(resources, dict):
+            limits = resources.get("limits")
+            if isinstance(limits, dict) and limits.get("memory") not in (None, ""):
+                return True
+    return False
+
+
+def _has_cpu_limit(cfg: dict[str, Any]) -> bool:
+    if cfg.get("cpus") not in (None, ""):
+        return True
+    deploy = cfg.get("deploy")
+    if isinstance(deploy, dict):
+        resources = deploy.get("resources")
+        if isinstance(resources, dict):
+            limits = resources.get("limits")
+            if isinstance(limits, dict) and limits.get("cpus") not in (None, ""):
+                return True
+    return False
+
+
+def _has_valid_healthcheck(cfg: dict[str, Any]) -> bool:
+    hc = cfg.get("healthcheck")
+    if not isinstance(hc, dict):
+        return False
+    if hc.get("disable") is True:
+        return False
+    test = hc.get("test")
+    if not test:
+        return False
+    for required in ("interval", "timeout", "retries"):
+        if hc.get(required) in (None, ""):
+            return False
+    return True
+
+
+def _has_no_new_privileges(cfg: dict[str, Any]) -> bool:
+    sec_opt = cfg.get("security_opt")
+    if not isinstance(sec_opt, list):
+        return False
+    for item in sec_opt:
+        if isinstance(item, str) and item.strip() == "no-new-privileges:true":
+            return True
+    return False
+
+
+def _check_image_pinning(image: str) -> str | None:
+    cleaned = image.strip()
+    if not cleaned:
+        return None
+    if "@sha256:" in cleaned:
+        return None
+
+    # Isolate image name+tag after last '/' so registry ports (host:5000/img) aren't parsed as tags
+    last_slash = cleaned.rfind("/")
+    tail = cleaned[last_slash + 1 :] if last_slash != -1 else cleaned
+
+    # Find ':' outside ${...}
+    colon_idx = -1
+    brace_depth = 0
+    for idx, ch in enumerate(tail):
+        if ch == "$" and idx + 1 < len(tail) and tail[idx + 1] == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == ":" and brace_depth == 0:
+            colon_idx = idx
+            break
+
+    if colon_idx == -1:
+        return f"image '{cleaned}' has no pinned version tag"
+
+    tag = tail[colon_idx + 1 :].strip()
+    if not tag or tag == "latest":
+        return f"image '{cleaned}' uses unpinned ':latest' tag"
+
+    var_match = VAR_DEFAULT_RE.match(tag)
+    if var_match:
+        default_tag = var_match.group(1).strip()
+        if default_tag == "latest" or not default_tag:
+            return f"image '{cleaned}' defaults to unpinned tag '{default_tag or '<empty>'}'"
+
+    return None
+
+
+def check_compose_content(
+    display_path: str,
+    file_path: Path,
+    content: str,
+    ignored_rules: frozenset[str],
+    file_reader: Any,
+) -> list[Violation]:
+    """Validate a Docker Compose file against DG001 and DG003-DG006."""
+    violations: list[Violation] = []
+    pragmas, invalid_pragmas = parse_pragmas(content)
+    for bad in invalid_pragmas:
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="PRAGMA",
+                line=bad.line,
+                message=bad.error or "invalid docker-guard pragma",
+                fix="use '# docker-guard: allow=DG00X -- <non-empty reason>'",
+            )
+        )
+
+    try:
+        data = yaml.safe_load(content)
+        service_lines, ports_key_lines, port_item_lines = _compose_node_map(content)
+    except yaml.YAMLError as exc:
+        raise ParseError(f"{display_path}: invalid YAML: {exc}") from exc
+
+    if not isinstance(data, dict):
+        return violations
+    services = data.get("services")
+    if not isinstance(services, dict):
+        return violations
+
+    lines = content.splitlines()
+    base_services: dict[str, dict[str, Any]] = {}
+    if _is_override_compose(file_path):
+        base_services = _find_base_compose_services(file_path, file_reader)
+
+    for svc_name, raw_cfg in services.items():
+        if not isinstance(raw_cfg, dict):
+            continue
+        svc_str = str(svc_name)
+        svc_line = service_lines.get(svc_str)
+        svc_allowed = pragmas_above_line(lines, svc_line, pragmas) if svc_line else frozenset()
+
+        # DG001: Always check ports directly on this file
+        if "DG001" not in ignored_rules and "DG001" not in svc_allowed:
+            ports_val = raw_cfg.get("ports")
+            if isinstance(ports_val, list):
+                ports_key_line = ports_key_lines.get(svc_str)
+                ports_block_allowed = (
+                    pragmas_above_line(lines, ports_key_line, pragmas)
+                    if ports_key_line
+                    else frozenset()
+                )
+                item_lines = port_item_lines.get(svc_str, [])
+                # A pragma immediately above the first item in `ports:` covers the ports block
+                if item_lines and "DG001" in pragmas_above_line(lines, item_lines[0], pragmas):
+                    ports_block_allowed = ports_block_allowed | frozenset({"DG001"})
+
+                if "DG001" not in ports_block_allowed:
+                    for idx, port_entry in enumerate(ports_val):
+                        item_line = item_lines[idx] if idx < len(item_lines) else ports_key_line
+                        item_allowed = (
+                            pragmas_above_line(lines, item_line, pragmas)
+                            if item_line
+                            else frozenset()
+                        )
+                        if "DG001" in item_allowed:
+                            continue
+
+                        if isinstance(port_entry, (str, int)):
+                            reason = check_port_spec(str(port_entry))
+                            if reason:
+                                violations.append(
+                                    Violation(
+                                        file=display_path,
+                                        rule="DG001",
+                                        line=item_line,
+                                        service=svc_str,
+                                        message=f"service '{svc_str}': {reason}.",
+                                        fix="bind to loopback (e.g. '127.0.0.1:HOST:CONTAINER')",
+                                    )
+                                )
+                        elif isinstance(port_entry, dict) and "published" in port_entry:
+                            host_ip = port_entry.get("host_ip")
+                            if not isinstance(host_ip, str) or not _is_loopback_host(host_ip):
+                                pub = port_entry.get("published")
+                                violations.append(
+                                    Violation(
+                                        file=display_path,
+                                        rule="DG001",
+                                        line=item_line,
+                                        service=svc_str,
+                                        message=(
+                                            f"service '{svc_str}': published port '{pub}' "
+                                            f"has host_ip={host_ip!r} (must be loopback)."
+                                        ),
+                                        fix="add 'host_ip: 127.0.0.1' to the port mapping",
+                                    )
+                                )
+
+        # Merge with base service (if override file) before evaluating DG003-DG006
+        effective_cfg = (
+            _deep_merge_service(base_services[svc_str], raw_cfg)
+            if svc_str in base_services
+            else raw_cfg
+        )
+
+        # DG003: Resource limits (memory and CPU)
+        if "DG003" not in ignored_rules and "DG003" not in svc_allowed:
+            has_mem = _has_memory_limit(effective_cfg)
+            has_cpu = _has_cpu_limit(effective_cfg)
+            if not has_mem or not has_cpu:
+                missing = []
+                if not has_mem:
+                    missing.append("memory")
+                if not has_cpu:
+                    missing.append("CPU")
+                missing_str = " and ".join(missing)
+                violations.append(
+                    Violation(
+                        file=display_path,
+                        rule="DG003",
+                        line=svc_line,
+                        service=svc_str,
+                        message=f"service '{svc_str}': missing {missing_str} limit(s).",
+                        fix="add mem_limit/cpus or deploy.resources.limits.{memory,cpus}",
+                    )
+                )
+
+        # DG004: Healthcheck
+        if (
+            "DG004" not in ignored_rules
+            and "DG004" not in svc_allowed
+            and not _is_oneshot_service(svc_str, effective_cfg)
+            and not _has_valid_healthcheck(effective_cfg)
+        ):
+            violations.append(
+                Violation(
+                    file=display_path,
+                    rule="DG004",
+                    line=svc_line,
+                    service=svc_str,
+                    message=(
+                        f"service '{svc_str}': missing complete healthcheck "
+                        "(requires test, interval, timeout, retries)."
+                    ),
+                    fix="define healthcheck with test, interval, timeout, and retries",
+                )
+            )
+
+        # DG005: no-new-privileges:true
+        if (
+            "DG005" not in ignored_rules
+            and "DG005" not in svc_allowed
+            and not _has_no_new_privileges(effective_cfg)
+        ):
+            violations.append(
+                Violation(
+                    file=display_path,
+                    rule="DG005",
+                    line=svc_line,
+                    service=svc_str,
+                    message=(
+                        f"service '{svc_str}': missing 'no-new-privileges:true' in security_opt."
+                    ),
+                    fix="add security_opt: [no-new-privileges:true]",
+                )
+            )
+
+        # DG006: Image pinning
+        if "DG006" not in ignored_rules and "DG006" not in svc_allowed:
+            image = effective_cfg.get("image")
+            if isinstance(image, str):
+                img_reason = _check_image_pinning(image)
+                if img_reason:
+                    violations.append(
+                        Violation(
+                            file=display_path,
+                            rule="DG006",
+                            line=svc_line,
+                            service=svc_str,
+                            message=f"service '{svc_str}': {img_reason}.",
+                            fix=(
+                                "pin an explicit version tag (e.g. 'postgres:17.4-alpine') "
+                                "or @sha256 digest"
+                            ),
+                        )
+                    )
+
+    return violations
+
+
+def _join_continued_lines(text: str, start_line: int) -> list[tuple[int, str]]:
+    """Join backslash-continued shell lines, preserving the 1-based start line of each command."""
+    logical: list[tuple[int, str]] = []
+    raw_lines = text.splitlines()
+    buf: list[str] = []
+    cmd_start = start_line
+
+    for offset, raw in enumerate(raw_lines):
+        line_no = start_line + offset
+        stripped = raw.rstrip()
+        if not buf:
+            if not stripped.strip() or stripped.lstrip().startswith("#"):
+                continue
+            cmd_start = line_no
+        if stripped.endswith("\\") and not stripped.endswith("\\\\"):
+            buf.append(stripped[:-1])
+        else:
+            buf.append(stripped)
+            logical.append((cmd_start, " ".join(part.strip() for part in buf)))
+            buf = []
+    if buf:
+        logical.append((cmd_start, " ".join(part.strip() for part in buf)))
+    return logical
+
+
+def _extract_docker_run_segments(command_line: str) -> list[list[str]]:
+    """Find tokenized `docker [container] run ...` invocations in a shell command line."""
+    segments: list[list[str]] = []
+    for subcmd in SHELL_SPLIT_RE.split(command_line):
+        subcmd = subcmd.strip()
+        if "docker" not in subcmd:
+            continue
+        try:
+            tokens = shlex.split(subcmd, comments=True)
+        except ValueError:
+            # Fallback for unbalanced quotes in complex shell snippets (e.g. ssh remote commands)
+            tokens = subcmd.split()
+
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            # Handle quoted remote commands like: ssh host "docker run -d ..."
+            if "docker" in tok and tok != "docker" and " " in tok:
+                segments.extend(_extract_docker_run_segments(tok))
+                idx += 1
+                continue
+            if tok == "docker":
+                if idx + 1 < len(tokens) and tokens[idx + 1] == "run":
+                    segments.append(tokens[idx + 2 :])
+                    break
+                if (
+                    idx + 2 < len(tokens)
+                    and tokens[idx + 1] == "container"
+                    and tokens[idx + 2] == "run"
+                ):
+                    segments.append(tokens[idx + 3 :])
+                    break
+            idx += 1
+    return segments
+
+
+def _inspect_docker_run_args(
+    args: list[str],
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """Return (daemon_flag_if_found, list_of_(flag_display, port_reason))."""
+    daemon_flag: str | None = None
+    port_issues: list[tuple[str, str]] = []
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            break
+        if not arg.startswith("-"):
+            # Reached the image name; everything after is container command/args
+            break
+
+        if arg in ("-d", "--detach"):
+            daemon_flag = arg
+        elif arg == "--restart":
+            val = args[idx + 1] if idx + 1 < len(args) else ""
+            if val.lower() != "no":
+                daemon_flag = f"--restart {val}".strip()
+            idx += 1
+        elif arg.startswith("--restart="):
+            val = arg.split("=", 1)[1]
+            if val.lower() != "no":
+                daemon_flag = arg
+        elif arg in ("-p", "--publish"):
+            if idx + 1 < len(args):
+                spec = args[idx + 1]
+                reason = check_port_spec(spec)
+                if reason:
+                    port_issues.append((f"{arg} {spec}", reason))
+                idx += 1
+        elif arg.startswith("--publish="):
+            spec = arg.split("=", 1)[1]
+            reason = check_port_spec(spec)
+            if reason:
+                port_issues.append((arg, reason))
+        elif arg.startswith("-p") and len(arg) > 2:
+            spec = arg[2:].lstrip("=")
+            reason = check_port_spec(spec)
+            if reason:
+                port_issues.append((arg, reason))
+        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
+            # Skip short options with attached values (e.g. -v/var/run/docker.sock, -eFOO=dev)
+            if arg[1] in ("e", "v", "w", "u", "m", "l", "h"):
+                idx += 1
+                continue
+            # Combined short flags, e.g. -dit, -dp
+            short_flags = arg[1:]
+            if "d" in short_flags:
+                daemon_flag = arg
+            if "p" in short_flags and short_flags.endswith("p") and idx + 1 < len(args):
+                spec = args[idx + 1]
+                reason = check_port_spec(spec)
+                if reason:
+                    port_issues.append((f"-p {spec}", reason))
+                idx += 1
+        elif arg in (
+            "-e",
+            "--env",
+            "--env-file",
+            "-v",
+            "--volume",
+            "--mount",
+            "--name",
+            "--network",
+            "--net",
+            "-w",
+            "--workdir",
+            "-u",
+            "--user",
+            "--entrypoint",
+            "-m",
+            "--memory",
+            "--cpus",
+            "--label",
+            "-l",
+            "--log-driver",
+            "--log-opt",
+            "--security-opt",
+            "--add-host",
+            "--cap-add",
+            "--cap-drop",
+            "--platform",
+            "--pull",
+        ):
+            idx += 1
+        idx += 1
+
+    return daemon_flag, port_issues
+
+
+def _scan_shell_block(
+    display_path: str,
+    full_file_lines: list[str],
+    block_text: str,
+    block_start_line: int,
+    pragmas: dict[int, Pragma],
+    ignored_rules: frozenset[str],
+    context_label: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for line_no, cmd_line in _join_continued_lines(block_text, block_start_line):
+        if "docker" not in cmd_line:
+            continue
+        allowed = pragmas_above_line(full_file_lines, line_no, pragmas)
+        for run_args in _extract_docker_run_segments(cmd_line):
+            daemon_flag, port_issues = _inspect_docker_run_args(run_args)
+            if daemon_flag and "DG002" not in ignored_rules and "DG002" not in allowed:
+                violations.append(
+                    Violation(
+                        file=display_path,
+                        rule="DG002",
+                        line=line_no,
+                        message=(
+                            f"line {line_no}: daemonized 'docker run' ({daemon_flag}) "
+                            f"found in {context_label}."
+                        ),
+                        fix="deploy with 'docker compose up -d --remove-orphans --wait'",
+                    )
+                )
+            if "DG001" not in ignored_rules and "DG001" not in allowed:
+                for flag_display, _reason in port_issues:
+                    violations.append(
+                        Violation(
+                            file=display_path,
+                            rule="DG001",
+                            line=line_no,
+                            message=(
+                                f"line {line_no}: '{flag_display}' binds to non-loopback address."
+                            ),
+                            fix="use '-p 127.0.0.1:HOST:CONTAINER' (or move to Compose)",
+                        )
+                    )
+    return violations
+
+
+def check_shell_content(
+    display_path: str,
+    content: str,
+    ignored_rules: frozenset[str],
+) -> list[Violation]:
+    """Validate a shell script against DG001 and DG002."""
+    violations: list[Violation] = []
+    pragmas, invalid_pragmas = parse_pragmas(content)
+    for bad in invalid_pragmas:
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="PRAGMA",
+                line=bad.line,
+                message=bad.error or "invalid docker-guard pragma",
+                fix="use '# docker-guard: allow=DG00X -- <non-empty reason>'",
+            )
+        )
+    full_lines = content.splitlines()
+    violations.extend(
+        _scan_shell_block(
+            display_path=display_path,
+            full_file_lines=full_lines,
+            block_text=content,
+            block_start_line=1,
+            pragmas=pragmas,
+            ignored_rules=ignored_rules,
+            context_label="shell script",
+        )
+    )
+    return violations
+
+
+def _extract_workflow_run_blocks(content: str) -> list[tuple[int, str]]:
+    """Extract (start_line, script_text) for step `run:` and action `script:` blocks."""
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return []
+    blocks: list[tuple[int, str]] = []
+
+    def walk(node: yaml.Node) -> None:
+        if isinstance(node, yaml.MappingNode):
+            for k_node, v_node in node.value:
+                if (
+                    isinstance(k_node, yaml.ScalarNode)
+                    and k_node.value in ("run", "script")
+                    and isinstance(v_node, yaml.ScalarNode)
+                ):
+                    start = v_node.start_mark.line + 1
+                    if v_node.style in ("|", ">"):
+                        start += 1
+                    blocks.append((start, str(v_node.value)))
+                else:
+                    walk(v_node)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                walk(item)
+
+    walk(root)
+    return blocks
+
+
+def check_workflow_content(
+    display_path: str,
+    content: str,
+    ignored_rules: frozenset[str],
+) -> list[Violation]:
+    """Validate a GitHub Actions workflow against DG001 and DG002."""
+    violations: list[Violation] = []
+    pragmas, invalid_pragmas = parse_pragmas(content)
+    for bad in invalid_pragmas:
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="PRAGMA",
+                line=bad.line,
+                message=bad.error or "invalid docker-guard pragma",
+                fix="use '# docker-guard: allow=DG00X -- <non-empty reason>'",
+            )
+        )
+
+    try:
+        blocks = _extract_workflow_run_blocks(content)
+    except yaml.YAMLError as exc:
+        raise ParseError(f"{display_path}: invalid YAML: {exc}") from exc
+
+    full_lines = content.splitlines()
+    for start_line, script_text in blocks:
+        violations.extend(
+            _scan_shell_block(
+                display_path=display_path,
+                full_file_lines=full_lines,
+                block_text=script_text,
+                block_start_line=start_line,
+                pragmas=pragmas,
+                ignored_rules=ignored_rules,
+                context_label="workflow",
+            )
+        )
+    return violations
+
+
+def discover_files(targets: list[Path]) -> list[Path]:
+    """Discover matching Compose, workflow, and shell files under the given paths."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    for target in targets:
+        resolved = target.resolve()
+        if not resolved.exists():
+            raise ParseError(f"path does not exist: {target}")
+        if resolved.is_file():
+            if classify_file(resolved) is not None and resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
+            continue
+
+        for root, dirs, files in os.walk(resolved):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            root_path = Path(root)
+            for fname in sorted(files):
+                fpath = root_path / fname
+                if classify_file(fpath) is not None and fpath not in seen:
+                    seen.add(fpath)
+                    found.append(fpath)
+    return found
+
+
+def scan_file(
+    display_path: str,
+    file_path: Path,
+    content: str,
+    ignored_rules: frozenset[str],
+    file_reader: Any,
+) -> list[Violation]:
+    kind = classify_file(file_path)
+    if kind == "compose":
+        return check_compose_content(display_path, file_path, content, ignored_rules, file_reader)
+    if kind == "workflow":
+        return check_workflow_content(display_path, content, ignored_rules)
+    if kind == "shell":
+        return check_shell_content(display_path, content, ignored_rules)
+    return []
+
+
+def _git_run(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def scan_staged(ignored_rules: frozenset[str]) -> tuple[list[Violation], int]:
+    """Scan git-staged files by reading their index blobs via `git show :<path>`."""
+    top = _git_run(["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        raise ParseError("not inside a git repository (--staged requires git)")
+    repo_root = Path(top.stdout.strip())
+
+    diff = _git_run(["diff", "--cached", "--name-only", "--diff-filter=ACM"], cwd=repo_root)
+    if diff.returncode != 0:
+        raise ParseError(f"git diff --cached failed: {diff.stderr.strip()}")
+
+    staged_rel_paths = [
+        line.strip()
+        for line in diff.stdout.splitlines()
+        if line.strip() and classify_file(Path(line.strip())) is not None
+    ]
+    if not staged_rel_paths:
+        return [], 0
+
+    staged_set = set(staged_rel_paths)
+
+    def read_staged_or_disk(path: Path) -> str | None:
+        try:
+            rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel = path.as_posix()
+        if rel in staged_set:
+            blob = _git_run(["show", f":{rel}"], cwd=repo_root)
+            if blob.returncode == 0:
+                return blob.stdout
+        if path.is_file():
+            try:
+                return path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+        return None
+
+    all_violations: list[Violation] = []
+    for rel in staged_rel_paths:
+        blob = _git_run(["show", f":{rel}"], cwd=repo_root)
+        if blob.returncode != 0:
+            raise ParseError(f"git show ':{rel}' failed: {blob.stderr.strip()}")
+        full_path = repo_root / rel
+        all_violations.extend(
+            scan_file(rel, full_path, blob.stdout, ignored_rules, read_staged_or_disk)
+        )
+    return all_violations, len(staged_rel_paths)
+
+
+def scan_paths(
+    paths: list[Path],
+    ignored_rules: frozenset[str],
+    display_root: Path | None = None,
+) -> tuple[list[Violation], int]:
+    """Scan files or directories on disk."""
+    base_dir = (display_root or Path.cwd()).resolve()
+    files = discover_files(paths)
+
+    def read_disk(path: Path) -> str | None:
+        if path.is_file():
+            try:
+                return path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+        return None
+
+    all_violations: list[Violation] = []
+    for fpath in files:
+        try:
+            display = fpath.relative_to(base_dir).as_posix()
+        except ValueError:
+            display = str(fpath)
+        try:
+            content = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ParseError(f"unable to read {display}: {exc}") from exc
+        all_violations.extend(scan_file(display, fpath, content, ignored_rules, read_disk))
+    return all_violations, len(files)
+
+
+def discover_git_repos(workspace: Path) -> list[Path]:
+    """Find git repositories under a workspace directory."""
+    resolved = workspace.resolve()
+    if not resolved.is_dir():
+        raise ParseError(f"audit directory does not exist: {workspace}")
+    repos: list[Path] = []
+    for child in sorted(resolved.iterdir()):
+        if not child.is_dir() or child.name in SKIP_DIRS:
+            continue
+        if (child / ".git").exists():
+            repos.append(child)
+    return repos
+
+
+def format_text(violations: list[Violation]) -> str:
+    if not violations:
+        return "docker-guard: no violations found."
+    grouped: dict[str, list[Violation]] = {}
+    for v in violations:
+        grouped.setdefault(v.file, []).append(v)
+
+    lines: list[str] = []
+    for file_path, items in grouped.items():
+        lines.append(f"{file_path}:")
+        for item in items:
+            lines.append(f"  [{item.rule}] {item.message}")
+            lines.append(f"          Fix: {item.fix}")
+        lines.append("")
+    lines.append(f"Found {len(violations)} violation(s) across {len(grouped)} file(s).")
+    return "\n".join(lines)
+
+
+def format_audit_text(
+    repo_results: list[tuple[str, int, list[Violation]]],
+) -> str:
+    lines: list[str] = []
+    total_violations = 0
+    total_files = 0
+    lines.append(f"{'Repository':<28} {'Files':>6} {'Violations':>11}  Rules")
+    lines.append("-" * 68)
+    for repo_name, scanned_count, viols in repo_results:
+        total_files += scanned_count
+        total_violations += len(viols)
+        rule_counts: dict[str, int] = {}
+        for v in viols:
+            rule_counts[v.rule] = rule_counts.get(v.rule, 0) + 1
+        rules_summary = (
+            ", ".join(f"{r}:{c}" for r, c in sorted(rule_counts.items()))
+            if rule_counts
+            else "clean"
+        )
+        lines.append(f"{repo_name:<28} {scanned_count:>6} {len(viols):>11}  {rules_summary}")
+    lines.append("-" * 68)
+    lines.append(
+        f"{'TOTAL':<28} {total_files:>6} {total_violations:>11}  ({len(repo_results)} repo(s))"
+    )
+
+    all_viols = [v for _, _, vs in repo_results for v in vs]
+    if all_viols:
+        lines.append("")
+        lines.append(format_text(all_viols))
+    return "\n".join(lines)
+
+
+def parse_ignored_rules(raw_values: list[str]) -> frozenset[str]:
+    ignored: set[str] = set()
+    for val in raw_values:
+        for item in val.split(","):
+            rule = item.strip().upper()
+            if not rule:
+                continue
+            if rule not in ALL_RULES:
+                raise ParseError(
+                    f"unknown rule ID in --ignore: '{rule}' (valid: {', '.join(sorted(ALL_RULES))})"
+                )
+            ignored.add(rule)
+    return frozenset(ignored)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="docker-guard",
+        description="Deterministic Docker & Docker Compose standards enforcement (DG001-DG006).",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="Files or directories to scan (default: current directory).",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Scan only git-staged matching files (reads from git index).",
+    )
+    parser.add_argument(
+        "--audit",
+        metavar="DIR",
+        help="Scan all git repositories under DIR and print a summary table.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Rule ID(s) to ignore (comma-separated or repeatable, e.g. --ignore DG006).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.staged and args.audit:
+        print("docker-guard: --staged and --audit are mutually exclusive", file=sys.stderr)
+        return 2
+
+    try:
+        ignored = parse_ignored_rules(args.ignore)
+
+        if args.audit:
+            workspace = Path(args.audit)
+            repos = discover_git_repos(workspace)
+            repo_results: list[tuple[str, int, list[Violation]]] = []
+            for repo in repos:
+                viols, count = scan_paths([repo], ignored, display_root=repo)
+                prefixed = [
+                    Violation(
+                        file=f"{repo.name}/{v.file}",
+                        rule=v.rule,
+                        message=v.message,
+                        fix=v.fix,
+                        line=v.line,
+                        service=v.service,
+                    )
+                    for v in viols
+                ]
+                repo_results.append((repo.name, count, prefixed))
+
+            total_viols = sum(len(vs) for _, _, vs in repo_results)
+            if args.format == "json":
+                payload = {
+                    "workspace": str(workspace.resolve()),
+                    "repos": [
+                        {
+                            "name": name,
+                            "files_scanned": count,
+                            "violations": [v.to_dict() for v in vs],
+                        }
+                        for name, count, vs in repo_results
+                    ],
+                    "total_violations": total_viols,
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                print(format_audit_text(repo_results))
+            return 1 if total_viols > 0 else 0
+
+        if args.staged:
+            violations, scanned_count = scan_staged(ignored)
+        else:
+            target_paths = [Path(p) for p in args.paths] if args.paths else [Path(".")]
+            violations, scanned_count = scan_paths(target_paths, ignored)
+
+        if args.format == "json":
+            payload = {
+                "files_scanned": scanned_count,
+                "violation_count": len(violations),
+                "violations": [v.to_dict() for v in violations],
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            if violations or not args.staged:
+                print(format_text(violations))
+        return 1 if violations else 0
+
+    except ParseError as exc:
+        print(f"docker-guard error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

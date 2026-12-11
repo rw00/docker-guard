@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: python3 -m pip install --quiet "pyyaml>=6.0,<7.0" pytest ruff
+
+      - name: Lint with ruff
+        run: |
+          ruff check bin/docker-guard tests/
+          ruff format --check bin/docker-guard tests/
+
+      - name: Verify executable permissions
+        run: test -x bin/docker-guard
+
+      - name: Run pytest
+        run: pytest -v tests/
+
+      - name: Self-check repository with docker-guard
+        run: ./bin/docker-guard .

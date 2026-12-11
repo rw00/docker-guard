@@ -1,0 +1,57 @@
+name: Docker Guard
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: "Space-separated paths to scan (default: .)"
+        required: false
+        type: string
+        default: "."
+      ignore:
+        description: "Comma-separated rule IDs to ignore (e.g. DG006)"
+        required: false
+        type: string
+        default: ""
+      guard_ref:
+        description: "Git ref of rw00/docker-guard to run (default: main)"
+        required: false
+        type: string
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  docker-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+
+      - name: Checkout docker-guard CLI
+        uses: actions/checkout@v4
+        with:
+          repository: rw00/docker-guard
+          ref: ${{ inputs.guard_ref }}
+          sparse-checkout: bin/docker-guard
+          path: .docker-guard-cli
+
+      - name: Ensure PyYAML is available
+        run: |
+          if ! python3 -c "import yaml" 2>/dev/null; then
+            python3 -m pip install --quiet "pyyaml>=6.0,<7.0"
+          fi
+
+      - name: Run docker-guard
+        env:
+          DG_PATHS: ${{ inputs.paths }}
+          DG_IGNORE: ${{ inputs.ignore }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$DG_IGNORE" ]]; then
+            args+=(--ignore "$DG_IGNORE")
+          fi
+          read -r -a path_args <<< "$DG_PATHS"
+          python3 .docker-guard-cli/bin/docker-guard "${args[@]}" "${path_args[@]}"
