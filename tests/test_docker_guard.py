@@ -497,3 +497,107 @@ services:
     (bad_yaml / "docker-compose.yml").write_text("services:\n  app: [unclosed\n", encoding="utf-8")
     res_err = _run_cli(str(bad_yaml))
     assert res_err.returncode == 2
+
+
+# ---------------------------------------------------------------------------
+# DG007: Non-root USER in Dockerfile final stage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_kind"),
+    [
+        ("Dockerfile", "dockerfile"),
+        ("Dockerfile.prod", "dockerfile"),
+        ("app.Dockerfile", "dockerfile"),
+        ("dockerfile.dev", "dockerfile"),
+        ("Dockerfile.bak", "dockerfile"),
+        ("README.md", None),
+        ("docker-compose.yml", "compose"),
+    ],
+)
+def test_dg007_dockerfile_classification(filename: str, expected_kind: str | None) -> None:
+    assert dg.classify_file(Path(filename)) == expected_kind
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "should_fail"),
+    [
+        ('FROM node:20-alpine\nWORKDIR /app\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER root\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER 0\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER 00:0\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER 0:0\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER root:root\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER ${APP_USER:-root}\nCMD ["node", "server.js"]\n', True),
+        ('FROM node:20-alpine\nUSER node\nUSER root\nCMD ["node", "server.js"]\n', True),
+        (
+            'FROM node:20-alpine AS builder\nUSER node\nFROM node:20-alpine\nCMD ["node"]\n',
+            True,
+        ),
+        (
+            'FROM node:20-alpine\nRUN <<EOF\nUSER node\nEOF\nCMD ["node"]\n',
+            True,
+        ),
+        ('FROM node:20-alpine\nUSER node\nCMD ["node", "server.js"]\n', False),
+        ('FROM node:20-alpine\nUSER 1000:1000\nCMD ["node", "server.js"]\n', False),
+        ('FROM node:20-alpine\nUSER root\nRUN true\nUSER app\nCMD ["app"]\n', False),
+        ('FROM node:20-alpine\nUSER ${APP_USER:-app}\nCMD ["app"]\n', False),
+        ('FROM --platform=linux/amd64 scratch\nCOPY app /app\nENTRYPOINT ["/app"]\n', False),
+        (
+            "FROM node:20-alpine AS base\nUSER node\n"
+            'FROM base AS prod\nCMD ["node", "server.js"]\n',
+            False,
+        ),
+        (
+            'FROM scratch AS base\nFROM base\nENTRYPOINT ["/app"]\n',
+            False,
+        ),
+        (
+            "FROM \\\n# comment inside continuation\nnode:20-alpine\n"
+            "USER \\\n# non-root user\nnode\n"
+            'CMD ["node"]\n',
+            False,
+        ),
+        (
+            "FROM node:20-alpine\nUSER node\n"
+            "COPY <<'EOF' /app/template\nFROM alpine\nUSER root\nEOF\n"
+            'CMD ["node"]\n',
+            False,
+        ),
+        (
+            '# docker-guard: allow=DG007 -- requires root for init\nFROM alpine:3.21\nCMD ["sh"]\n',
+            False,
+        ),
+        (
+            "FROM alpine:3.21 AS builder\n"
+            "# docker-guard: allow=DG007 -- legacy runtime requires root\n"
+            'FROM alpine:3.21\nCMD ["sh"]\n',
+            False,
+        ),
+        (
+            "FROM alpine:3.21\n"
+            "# docker-guard: allow=DG007 -- explicit root override\n"
+            'USER root\nCMD ["sh"]\n',
+            False,
+        ),
+    ],
+)
+def test_dg007_dockerfile_non_root(dockerfile: str, should_fail: bool) -> None:
+    viols = dg.check_dockerfile_content("Dockerfile", dockerfile, frozenset())
+    dg007 = [v for v in viols if v.rule == "DG007"]
+    assert (len(dg007) > 0) is should_fail
+
+
+def test_dg007_cli_discovery_and_ignore(tmp_path: Path) -> None:
+    df = tmp_path / "Dockerfile"
+    df.write_text('FROM alpine:3.21\nCMD ["sh"]\n', encoding="utf-8")
+
+    res = _run_cli(str(tmp_path), "--format", "json")
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["violation_count"] == 1
+    assert payload["violations"][0]["rule"] == "DG007"
+
+    res_ignored = _run_cli(str(tmp_path), "--ignore", "DG007")
+    assert res_ignored.returncode == 0
