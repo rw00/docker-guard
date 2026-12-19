@@ -1,6 +1,6 @@
 # docker-guard
 
-Deterministic, zero-friction enforcement of Docker and Docker Compose standards (`DG001`–`DG006`) across local `pre-commit` hooks, GitHub Actions CI, and multi-repo workspace audits.
+Deterministic, zero-friction enforcement of Docker and Docker Compose standards (`DG001`–`DG007`) across local `pre-commit` hooks, GitHub Actions CI, and multi-repo workspace audits.
 
 ## Rules
 
@@ -12,6 +12,7 @@ Deterministic, zero-friction enforcement of Docker and Docker Compose standards 
 | **`DG004`** | Compose (`services.*`) | Missing `healthcheck:` on a long-running service | Define `healthcheck` with `test`, `interval`, `timeout`, and `retries`. One-shot services (`restart: "no"` or init/migration `profiles:`) are automatically exempt. |
 | **`DG005`** | Compose (`services.*`) | Missing `no-new-privileges:true` in `security_opt:` | Add `security_opt: ["no-new-privileges:true"]`. |
 | **`DG006`** | Compose (`services.*`) | Unpinned image (`:latest`, untagged, or `${TAG:-latest}`) | Pin an explicit version tag (e.g. `postgres:17.4-alpine`) or `@sha256:...` digest. `build:`-only services without `image:` are allowed. |
+| **`DG007`** | `Dockerfile`, `Dockerfile.*`, `*.Dockerfile` | Final build stage has no non-root `USER` instruction (or ends on `USER root` / `USER 0`) | Add a non-root user (e.g. `USER node`, `USER app`, `USER 101`) in the final stage. `FROM scratch` stages are exempt. |
 
 ## Requirements
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Docker & Docker Compose standards enforcement CLI (DG001-DG006)."""
+"""Deterministic Docker & Docker Compose standards enforcement CLI (DG001-DG007)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ except ImportError:
     )
     sys.exit(2)
 
-ALL_RULES: frozenset[str] = frozenset({"DG001", "DG002", "DG003", "DG004", "DG005", "DG006"})
+ALL_RULES: frozenset[str] = frozenset(
+    {"DG001", "DG002", "DG003", "DG004", "DG005", "DG006", "DG007"}
+)
 SKIP_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", ".venv", "venv", "vendor", "__pycache__"}
 )
@@ -102,6 +104,11 @@ def is_shell_path(path: Path) -> bool:
     return path.suffix.lower() == ".sh"
 
 
+def is_dockerfile_path(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
+
+
 def classify_file(path: Path) -> str | None:
     if is_workflow_path(path):
         return "workflow"
@@ -109,6 +116,8 @@ def classify_file(path: Path) -> str | None:
         return "compose"
     if is_shell_path(path):
         return "shell"
+    if is_dockerfile_path(path):
+        return "dockerfile"
     return None
 
 
@@ -929,8 +938,204 @@ def check_workflow_content(
     return violations
 
 
+HEREDOC_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_-]*)['\"]?")
+
+
+def _ends_with_unescaped_backslash(text: str) -> bool:
+    count = 0
+    for ch in reversed(text):
+        if ch == "\\":
+            count += 1
+        else:
+            break
+    return count % 2 == 1
+
+
+def _iter_dockerfile_instructions(content: str) -> list[tuple[int, str, str]]:
+    """Parse logical Dockerfile instructions as (start_line, keyword_upper, args)."""
+    instructions: list[tuple[int, str, str]] = []
+    lines = content.splitlines()
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        raw = lines[idx]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+
+        start_line = idx + 1
+        parts: list[str] = []
+        continuing = True
+        while continuing and idx < total:
+            cur = lines[idx].strip()
+            idx += 1
+            if not cur or cur.startswith("#"):
+                continue
+            if _ends_with_unescaped_backslash(cur):
+                parts.append(cur[:-1].rstrip())
+                continuing = True
+            else:
+                parts.append(cur)
+                continuing = False
+
+        joined = " ".join(p for p in parts if p).strip()
+        if not joined:
+            continue
+        tokens = joined.split(None, 1)
+        keyword = tokens[0].upper()
+        args = tokens[1].strip() if len(tokens) > 1 else ""
+        instructions.append((start_line, keyword, args))
+
+        # Skip BuildKit heredoc bodies so embedded lines are not parsed as instructions.
+        heredoc_delimiters = HEREDOC_RE.findall(args)
+        for delimiter in heredoc_delimiters:
+            while idx < total:
+                body_line = lines[idx].strip()
+                idx += 1
+                if body_line == delimiter:
+                    break
+
+    return instructions
+
+
+def _parse_dockerfile_from(from_args: str) -> tuple[str, str | None]:
+    """Extract (base_image, stage_alias_lower_or_none) from a FROM instruction."""
+    tokens = [tok for tok in from_args.split() if not tok.startswith("--")]
+    if not tokens:
+        return "", None
+    base_image = tokens[0]
+    alias: str | None = None
+    if len(tokens) >= 3 and tokens[1].upper() == "AS":
+        alias = tokens[2].lower()
+    return base_image, alias
+
+
+def _is_root_dockerfile_user(user_args: str) -> bool:
+    """Return True if a Dockerfile USER argument resolves to root/UID 0."""
+    cleaned = user_args.strip()
+    if not cleaned:
+        return True
+    # Split optional :group while ignoring colons inside ${VAR:-default}
+    brace_depth = 0
+    split_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch == "$" and idx + 1 < len(cleaned) and cleaned[idx + 1] == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == ":" and brace_depth == 0:
+            split_idx = idx
+            break
+    user_part = (cleaned[:split_idx] if split_idx != -1 else cleaned).strip().strip('"').strip("'")
+    var_match = VAR_DEFAULT_RE.match(user_part)
+    if var_match:
+        user_part = var_match.group(1).strip().strip('"').strip("'")
+    lowered = user_part.lower()
+    if lowered in {"root", ""}:
+        return True
+    return lowered.isdigit() and int(lowered) == 0
+
+
+def check_dockerfile_content(
+    display_path: str,
+    content: str,
+    ignored_rules: frozenset[str],
+) -> list[Violation]:
+    """Check a Dockerfile for DG007 (non-root USER in the final build stage)."""
+    violations: list[Violation] = []
+    pragmas, invalid_pragmas = parse_pragmas(content)
+
+    for bad in invalid_pragmas:
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="PRAGMA",
+                line=bad.line,
+                message=bad.error or "invalid docker-guard pragma",
+                fix="use '# docker-guard: allow=DG00X -- <non-empty reason>'",
+            )
+        )
+
+    if "DG007" in ignored_rules:
+        return violations
+
+    instructions = _iter_dockerfile_instructions(content)
+    # Track per-stage (is_scratch, last_user_args, last_user_line) for FROM <stage> inheritance.
+    stage_states: dict[str, tuple[bool, str | None, int | None]] = {}
+    current_from_line: int | None = None
+    current_alias: str | None = None
+    current_is_scratch = False
+    current_user_args: str | None = None
+    current_user_line: int | None = None
+
+    for line_no, kw, args in instructions:
+        if kw == "FROM":
+            if current_alias is not None:
+                stage_states[current_alias] = (
+                    current_is_scratch,
+                    current_user_args,
+                    current_user_line,
+                )
+            base_image, alias = _parse_dockerfile_from(args)
+            base_lower = base_image.lower()
+            current_from_line = line_no
+            current_alias = alias
+            if base_lower in stage_states:
+                current_is_scratch, current_user_args, current_user_line = stage_states[base_lower]
+            else:
+                current_is_scratch = base_lower == "scratch"
+                current_user_args = None
+                current_user_line = None
+        elif kw == "USER" and current_from_line is not None:
+            current_user_args = args
+            current_user_line = line_no
+
+    if current_from_line is None or current_is_scratch:
+        return violations
+
+    full_lines = content.splitlines()
+    top_allowed = pragmas_above_line(full_lines, 1, pragmas)
+    from_allowed = pragmas_above_line(full_lines, current_from_line, pragmas)
+
+    if current_user_args is None:
+        if "DG007" in top_allowed or "DG007" in from_allowed:
+            return violations
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="DG007",
+                line=current_from_line,
+                message="final stage has no non-root USER instruction (container runs as root)",
+                fix="add a non-root user (e.g. 'USER node' or 'USER app') in the final stage",
+            )
+        )
+        return violations
+
+    if _is_root_dockerfile_user(current_user_args):
+        user_allowed = (
+            pragmas_above_line(full_lines, current_user_line, pragmas)
+            if current_user_line is not None
+            else frozenset()
+        )
+        if "DG007" in top_allowed or "DG007" in from_allowed or "DG007" in user_allowed:
+            return violations
+        violations.append(
+            Violation(
+                file=display_path,
+                rule="DG007",
+                line=current_user_line,
+                message=f"final stage ends with root user ('USER {current_user_args}')",
+                fix="switch to a non-root user (e.g. 'USER node' or 'USER app') in the final stage",
+            )
+        )
+
+    return violations
+
+
 def discover_files(targets: list[Path]) -> list[Path]:
-    """Discover matching Compose, workflow, and shell files under the given paths."""
+    """Discover matching Compose, workflow, shell, and Dockerfile files under the given paths."""
     found: list[Path] = []
     seen: set[Path] = set()
 
@@ -969,6 +1174,8 @@ def scan_file(
         return check_workflow_content(display_path, content, ignored_rules)
     if kind == "shell":
         return check_shell_content(display_path, content, ignored_rules)
+    if kind == "dockerfile":
+        return check_dockerfile_content(display_path, content, ignored_rules)
     return []
 
 
@@ -1144,7 +1351,7 @@ def parse_ignored_rules(raw_values: list[str]) -> frozenset[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="docker-guard",
-        description="Deterministic Docker & Docker Compose standards enforcement (DG001-DG006).",
+        description="Deterministic Docker & Docker Compose standards enforcement (DG001-DG007).",
     )
     parser.add_argument(
         "paths",
